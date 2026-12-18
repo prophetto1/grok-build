@@ -1342,7 +1342,7 @@ async fn update_config_changes_subsequent_request_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Responses doom-loop check signals
+// Responses stream handling
 // ---------------------------------------------------------------------------
 
 fn responses_config(base_url: String, doom_loop: Option<DoomLoopRecoveryPolicy>) -> SamplerConfig {
@@ -1350,6 +1350,99 @@ fn responses_config(base_url: String, doom_loop: Option<DoomLoopRecoveryPolicy>)
     cfg.api_backend = ApiBackend::Responses;
     cfg.doom_loop_recovery = doom_loop;
     cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_json_keepalive_preserves_streamed_text_and_completion() {
+    let app = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            let mut events = sse::responses_api_events_exact("before after", "test-model");
+            events.insert(2, Event::default().data(r#"{"type":"keepalive"}"#));
+            events.insert(
+                3,
+                Event::default()
+                    .event("keepalive")
+                    .data(r#"{"sequence_number":42,"type":"keepalive"}"#),
+            );
+            Sse::new(stream::iter(
+                events.into_iter().map(Ok::<_, std::convert::Infallible>),
+            ))
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let handle = SamplerActor::spawn(
+        responses_config(server.base_url(), None),
+        RetryPolicy::default(),
+        event_tx,
+    );
+    handle.submit(RequestId::from("req-keepalive"), user_request("hi"));
+    let events = drain_until_terminal(&mut event_rx, Duration::from_secs(5)).await;
+    server.shutdown();
+
+    let Some(SamplingEvent::Completed { response, .. }) = events.last() else {
+        panic!(
+            "expected completion after keepalives, got {:?}",
+            events.last()
+        );
+    };
+    assert_eq!(response.assistant_text(), "before after");
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::ChannelToken {
+                channel: SamplingChannel::Text,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["before ", "after"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_json_keepalive_does_not_hide_unknown_events_or_provider_errors() {
+    for (data, expected_kind, detail) in [
+        (
+            r#"{"type":"response.unexpected","delta":"keepalive"}"#,
+            SamplingErrorKind::Serialization,
+            "response.unexpected",
+        ),
+        (
+            r#"{"error":{"type":"invalid_request_error","message":"provider rejected stream"}}"#,
+            SamplingErrorKind::Api,
+            "provider rejected stream",
+        ),
+    ] {
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                let mut events = sse::responses_api_events_exact("before after", "test-model");
+                events.truncate(2);
+                events.push(Event::default().data(r#"{"type":"keepalive"}"#));
+                events.push(Event::default().data(data));
+                Sse::new(stream::iter(
+                    events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                ))
+            }),
+        );
+        let server = MockServer::spawn(app).await;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut cfg = responses_config(server.base_url(), None);
+        cfg.max_retries = Some(0);
+        let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), event_tx);
+        handle.submit(RequestId::from("req-keepalive-error"), user_request("hi"));
+        let events = drain_until_terminal(&mut event_rx, Duration::from_secs(5)).await;
+        server.shutdown();
+
+        let Some(SamplingEvent::Failed { error, .. }) = events.last() else {
+            panic!("expected failure after keepalive, got {:?}", events.last());
+        };
+        assert_eq!(error.kind, expected_kind);
+        assert!(error.message.contains(detail), "got {:?}", error.message);
+    }
 }
 
 /// Server-reported doom-loop triggers flow through the actor rung onto the completed response, without retries.

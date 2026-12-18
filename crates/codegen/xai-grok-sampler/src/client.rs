@@ -90,12 +90,15 @@ impl GrokRequestHeaders<'_> {
 }
 
 /// Deserialize a Responses SSE event, stripping unknown tools and rewriting terminal `total_tokens` from `context_details`.
-pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStreamEvent> {
+/// A JSON keepalive carries no response event and returns `None`.
+pub(crate) fn deserialize_response_event(data: &str) -> Result<Option<rs::ResponseStreamEvent>> {
     let mut event = match serde_json::from_str::<rs::ResponseStreamEvent>(data) {
         Ok(event) => event,
         Err(first_err) => {
-            // Try sanitizing: parse as Value, strip unknown tools, retry.
             if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) {
+                if value.get("type").and_then(serde_json::Value::as_str) == Some("keepalive") {
+                    return Ok(None);
+                }
                 // Strip tools that async_openai's rs::Tool can't deserialize (e.g., xAI-specific "x_search")
                 // Instead of maintaining a hardcoded allowlist, try deserializing each tool entry; if it fails, drop it
                 if let Some(tools) = value
@@ -106,7 +109,7 @@ pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStrea
                 }
                 if let Ok(mut event) = serde_json::from_value::<rs::ResponseStreamEvent>(value) {
                     apply_terminal_event_overrides(&mut event, data);
-                    return Ok(event);
+                    return Ok(Some(event));
                 }
             }
             tracing::error!(
@@ -118,7 +121,7 @@ pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStrea
         }
     };
     apply_terminal_event_overrides(&mut event, data);
-    Ok(event)
+    Ok(Some(event))
 }
 
 /// On `response.completed` / `response.incomplete`, rewrite `usage.total_tokens` to the live context length from `context_details`.
@@ -1561,8 +1564,7 @@ impl SamplingClient {
 
         let doom_loop_for_stream = doom_loop.clone();
 
-        // The scan item is an `Option`: `Some(None)` skips an absorbed doom-loop event without terminating the stream (`filter_map` below)
-        // An outer `None` still ends the stream
+        // `Some(None)` skips a keepalive or an absorbed doom-loop event; an outer `None` ends the stream.
         let events = event_stream
             .scan(false, move |had_transport_error, event_res| {
                 if *had_transport_error {
@@ -1594,7 +1596,7 @@ impl SamplingClient {
                         } else if let Some(stream_error) = try_parse_stream_error(data) {
                             Some(Some(Err(stream_error)))
                         } else {
-                            Some(Some(deserialize_response_event(data)))
+                            Some(deserialize_response_event(data).transpose())
                         }
                     }
                     Err(e) => {
@@ -3327,7 +3329,7 @@ mod tests {
             }
         }"#;
         let event = deserialize_response_event(sse).expect("parse");
-        let rs::ResponseStreamEvent::ResponseCompleted(e) = event else {
+        let Some(rs::ResponseStreamEvent::ResponseCompleted(e)) = event else {
             panic!("expected ResponseCompleted");
         };
         let usage = e.response.usage.expect("usage present");
@@ -3364,7 +3366,7 @@ mod tests {
         };
 
         let event = deserialize_response_event(&make(78)).expect("parse");
-        let rs::ResponseStreamEvent::ResponseCompleted(e) = event else {
+        let Some(rs::ResponseStreamEvent::ResponseCompleted(e)) = event else {
             panic!("expected ResponseCompleted");
         };
         assert_eq!(
@@ -3378,7 +3380,7 @@ mod tests {
 
         // The REST mapper backfills 0 for unbilled requests: no stash.
         let event = deserialize_response_event(&make(0)).expect("parse");
-        let rs::ResponseStreamEvent::ResponseCompleted(e) = event else {
+        let Some(rs::ResponseStreamEvent::ResponseCompleted(e)) = event else {
             panic!("expected ResponseCompleted");
         };
         assert!(e.response.metadata.is_none());
@@ -3408,7 +3410,7 @@ mod tests {
             }
         }"#;
         let event = deserialize_response_event(sse).expect("parse");
-        let rs::ResponseStreamEvent::ResponseCompleted(e) = event else {
+        let Some(rs::ResponseStreamEvent::ResponseCompleted(e)) = event else {
             panic!("expected ResponseCompleted");
         };
         let usage = e.response.usage.expect("usage present");
@@ -3442,7 +3444,7 @@ mod tests {
             }
         }"#;
         let event = deserialize_response_event(sse).expect("parse");
-        let rs::ResponseStreamEvent::ResponseCompleted(e) = event else {
+        let Some(rs::ResponseStreamEvent::ResponseCompleted(e)) = event else {
             panic!("expected ResponseCompleted");
         };
         let usage = e.response.usage.expect("usage present");
@@ -3464,7 +3466,7 @@ mod tests {
         let event = deserialize_response_event(sse).expect("non-terminal event parses");
         assert!(matches!(
             event,
-            rs::ResponseStreamEvent::ResponseOutputTextDelta(_)
+            Some(rs::ResponseStreamEvent::ResponseOutputTextDelta(_))
         ));
     }
 
